@@ -5,12 +5,23 @@
 Implements:
   * model registration + global positive precision lambda (priors N(0,1/lambda))
   * round-based weighted match import / zero-drift round withdrawal
-  * MAP fit of theta (model strengths) and gamma (left-seat bias) with the
+  * MAP fit of theta (model strengths) and gamma (left-seat bias), with the
     inverse Hessian of the negative log-posterior as Gaussian covariance
   * gamma=0 debiased win rates and posterior score-difference std dev
   * blind ticket dispatch: max score-diff std pair (tie -> lexicographically
     smaller name pair), seed-driven balanced seats, anonymized labels
   * reveal (winner + round, w=1) / void with conflict rejection and atomic state
+
+Numeric robustness
+-------------------
+Weighted logistic regression spans weight/lambda scales from 1e-180 to 1e180.
+Plain float64 Gauss-Newton loses the saturated curvature (the Bernoulli
+information sigmoid*(1-sigmoid) underflows for large |eta|), which collapses the
+posterior std and sends theta to a wrong optimum.  All MAP / Hessian / inversion
+linear algebra therefore runs in high-precision :mod:`decimal` arithmetic
+(45 digits), which keeps every physically present eigenvalue representable and
+makes the estimator exactly scale invariant (multiplying all weights and lambda
+by the same positive constant leaves theta, gamma and win rates unchanged).
 
 Run:  python3 -I server.py            (PORT env, default 8000)
 """
@@ -25,8 +36,32 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
+from decimal import Decimal, getcontext, DefaultContext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, unquote
+
+# High precision is what makes 1e-180..1e180 weight scales and 1e20 one-sided
+# cells numerically exact; all values cross back to float64 at the boundary.
+# The decimal context is thread-local: ThreadingHTTPServer workers start from
+# DefaultContext, so the precision has to be raised on BOTH the default context
+# (inherited by every new thread) and the current (importing) thread.
+DECIMAL_PREC = 45
+DefaultContext.prec = DECIMAL_PREC
+getcontext().prec = DECIMAL_PREC
+_D = Decimal
+_D0 = _D(0)
+_D1 = _D(1)
+_D2 = _D(2)
+_TOL = _D("1e-30")          # gradient convergence tolerance (relative scale)
+
+
+def _high_precision():
+    """Ensure the calling (possibly HTTP worker) thread runs at full precision."""
+    ctx = getcontext()
+    if ctx.prec != DECIMAL_PREC:
+        ctx.prec = DECIMAL_PREC
+    return ctx
+
 
 DEFAULT_LAMBDA = 1.0
 SEED_SALT_DOMAIN = "gsb-blind-seat-v1"
@@ -36,55 +71,81 @@ MAX_BODY = 256 * 1024 * 1024
 
 
 # --------------------------------------------------------------------------- #
-# numeric core
+# high-precision numeric core (Decimal; stdlib only)
 # --------------------------------------------------------------------------- #
-def sigmoid(x):
-    if x >= 0.0:
-        z = math.exp(-x) if x < 709.0 else 0.0
-        return 1.0 / (1.0 + z)
-    z = math.exp(x) if x > -709.0 else 0.0
-    return z / (1.0 + z)
+def _to_decimal(x):
+    """Exact float/int -> Decimal via repr so 1e20 keeps all digits."""
+    return _D(repr(x))
 
 
-class SingularMatrix(Exception):
-    pass
+def _dsigmoid(z):
+    if z >= 0:
+        e = (-z).exp()
+        return _D1 / (_D1 + e)
+    e = z.exp()
+    return e / (_D1 + e)
 
 
-def solve_linear(a, b):
-    """Solve A x = b by Gauss-Jordan elimination with partial pivoting."""
+def _softplus_neg(z):
+    # -log sigmoid(z) = softplus(-z)
+    if z >= 0:
+        return (_D1 + (-z).exp()).ln()
+    return -z + (_D1 + z.exp()).ln()
+
+
+def _softplus(z):
+    # -log(1-sigmoid(z)) = softplus(z)
+    if z >= 0:
+        return z + (_D1 + (-z).exp()).ln()
+    return (_D1 + z.exp()).ln()
+
+
+def _cholesky(a, guard=None):
+    """Lower-triangular Cholesky factor L (L L^T = a) of a symmetric PD matrix."""
     n = len(a)
-    m = [a[i][:] + [b[i]] for i in range(n)]
-    for col in range(n):
-        piv = col
-        best = abs(m[col][col])
-        for r in range(col + 1, n):
-            v = abs(m[r][col])
-            if v > best:
-                best = v
-                piv = r
-        if best == 0.0 or not math.isfinite(best):
-            raise SingularMatrix("zero pivot")
-        if piv != col:
-            m[col], m[piv] = m[piv], m[col]
-        pv = m[col][col]
-        row = m[col]
-        for j in range(col, n + 1):
-            row[j] /= pv
-        for r in range(n):
-            if r == col:
-                continue
-            f = m[r][col]
-            if f:
-                mr = m[r]
-                for j in range(col, n + 1):
-                    mr[j] -= f * row[j]
-    return [m[i][n] for i in range(n)]
+    L = [[_D0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1):
+            s = a[i][j]
+            for k in range(j):
+                s -= L[i][k] * L[j][k]
+            if i == j:
+                if guard is not None and s < guard:
+                    s = guard
+                if s <= 0:
+                    raise SingularMatrix("non-positive-definite Hessian")
+                L[i][j] = s.sqrt()
+            else:
+                L[i][j] = s / L[j][j]
+    return L
 
 
-def invert_matrix(h):
-    """Invert H via one Gauss-Jordan pass on [H | I] with partial pivoting."""
+def _cholesky_solve(a, b, guard=None):
+    n = len(a)
+    L = _cholesky(a, guard)
+    y = [_D0] * n
+    for i in range(n):
+        s = b[i]
+        for k in range(i):
+            s -= L[i][k] * y[k]
+        y[i] = s / L[i][i]
+    x = [_D0] * n
+    for i in range(n - 1, -1, -1):
+        s = y[i]
+        for k in range(i + 1, n):
+            s -= L[k][i] * x[k]
+        x[i] = s / L[i][i]
+    return x
+
+
+def _invert_matrix(h):
+    """Invert a symmetric positive matrix via partial-pivot Gauss-Jordan.
+
+    High precision preserves the tiny (saturated-direction) eigenvalues that a
+    float64 inversion would round away.
+    """
     n = len(h)
-    m = [h[i][:] + [1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+    m = [h[i][:] + [_D1 if i == j else _D0 for j in range(n)] for i in range(n)]
     w = 2 * n
     for col in range(n):
         piv = col
@@ -94,7 +155,7 @@ def invert_matrix(h):
             if v > best:
                 best = v
                 piv = r
-        if best == 0.0 or not math.isfinite(best):
+        if not best.is_finite() or best == 0:
             raise SingularMatrix("zero pivot")
         if piv != col:
             m[col], m[piv] = m[piv], m[col]
@@ -113,34 +174,29 @@ def invert_matrix(h):
     return [row[n:] for row in m]
 
 
-def neg_log_posterior(p, obs, lam):
-    d = len(p)
-    v = 0.5 * lam * sum(x * x for x in p)
-    for li, ri, y, w in obs:
-        eta = p[li] - p[ri] + p[d - 1]
-        pr = sigmoid(eta)
-        if y == 1:
-            v -= w * math.log(pr if pr > 1e-300 else 1e-300)
-        else:
-            v -= w * math.log((1.0 - pr) if (1.0 - pr) > 1e-300 else 1e-300)
-    return v
+class SingularMatrix(Exception):
+    pass
 
 
-def grad_hessian(p, obs, lam):
+def _grad_hess(p, obs, lam):
+    """Gradient and Hessian of the negative log-posterior in Decimal.
+
+    obs entries are (li, ri, y:Decimal(0/1), w:Decimal).
+    """
     d = len(p)
+    gi = d - 1
     g = [lam * x for x in p]
-    h = [[0.0] * d for _ in range(d)]
+    h = [[_D0] * d for _ in range(d)]
     for k in range(d):
-        h[k][k] += lam
-    gi = d - 1  # gamma coordinate
+        h[k][k] = lam
     for li, ri, y, w in obs:
         eta = p[li] - p[ri] + p[gi]
-        pr = sigmoid(eta)
+        pr = _dsigmoid(eta)
         e = pr - y
+        q = w * pr * (_D1 - pr)          # Bernoulli information, never clipped
         g[li] += w * e
         g[ri] -= w * e
         g[gi] += w * e
-        q = w * pr * (1.0 - pr)
         h[li][li] += q
         h[ri][ri] += q
         h[gi][gi] += q
@@ -153,64 +209,252 @@ def grad_hessian(p, obs, lam):
     return g, h
 
 
-def fit_map(obs, lam, d):
-    """MAP via damped Newton (Armijo). Strictly convex: lam > 0."""
+def _neg_log_posterior(p, obs, lam):
+    gi = len(p) - 1
+    v = (lam / _D2) * sum(x * x for x in p)
+    for li, ri, y, w in obs:
+        eta = p[li] - p[ri] + p[gi]
+        v += w * (_softplus_neg(eta) if y == 1 else _softplus(eta))
+    return v
+
+
+def _float_sigmoid(z):
+    if z >= 0.0:
+        return 1.0 / (1.0 + math.exp(-z)) if z < 709.0 else 1.0
+    e = math.exp(z)
+    return e / (1.0 + e) if z > -709.0 else e
+
+
+def _float_q(z):
+    """Stable sigmoid(z)*(1-sigmoid(z)); exact even when sigmoid saturates."""
+    az = abs(z)
+    if az >= 37.0:
+        return math.exp(-az)
+    t = math.tanh(0.5 * z)
+    return 0.25 * (1.0 - t * t)
+
+
+def _float_gauss(a, b):
+    """Gauss-Jordan solve A x = b with partial pivoting (float64)."""
+    n = len(a)
+    m = [a[i][:] + [b[i]] for i in range(n)]
+    for col in range(n):
+        piv = col
+        best = abs(m[col][col])
+        for r in range(col + 1, n):
+            v = abs(m[r][col])
+            if v > best:
+                best = v
+                piv = r
+        if best == 0.0 or not math.isfinite(best):
+            raise SingularMatrix("zero pivot")
+        if piv != col:
+            m[col], m[piv] = m[piv], m[col]
+        row = m[col]
+        pv = row[col]
+        for j in range(col, n + 1):
+            row[j] /= pv
+        for r in range(n):
+            if r == col:
+                continue
+            f = m[r][col]
+            if f:
+                mr = m[r]
+                for j in range(col, n + 1):
+                    mr[j] -= f * row[j]
+    return [m[i][n] for i in range(n)]
+
+
+def _float_grad_hess(p, obs, lam):
+    d = len(p)
+    gi = d - 1
+    g = [lam * x for x in p]
+    h = [[0.0] * d for _ in range(d)]
+    for k in range(d):
+        h[k][k] = lam
+    for li, ri, y, w in obs:
+        eta = p[li] - p[ri] + p[gi]
+        pr = _float_sigmoid(eta)
+        e = pr - y
+        q = w * _float_q(eta)
+        g[li] += w * e
+        g[ri] -= w * e
+        g[gi] += w * e
+        h[li][li] += q
+        h[ri][ri] += q
+        h[gi][gi] += q
+        h[li][ri] -= q
+        h[ri][li] -= q
+        h[li][gi] += q
+        h[gi][li] += q
+        h[ri][gi] -= q
+        h[gi][ri] -= q
+    return g, h
+
+
+def _float_nll(p, obs, lam):
+    gi = len(p) - 1
+    v = 0.5 * lam * sum(x * x for x in p)
+    for li, ri, y, w in obs:
+        eta = p[li] - p[ri] + p[gi]
+        if y == 1:
+            v += w * (math.log1p(math.exp(-eta)) if eta > -37.0 else -eta)
+        else:
+            v += w * (math.log1p(math.exp(eta)) if eta < 37.0 else eta)
+    return v
+
+
+def _fit_map_float(obs, lam, d):
+    """Fast float64 backtracking Newton.
+
+    Returns (p, reliable).  ``reliable`` is False if a pivot failed, a step
+    could not decrease the objective, or a non-finite value appeared -- in
+    those cases the saturated-direction curvature is beyond float64 and the
+    caller must refine in high precision.
+    """
     p = [0.0] * d
-    last_move = 1.0
-    for _it in range(80):
-        g, h = grad_hessian(p, obs, lam)
+    for _ in range(100):
+        g, h = _float_grad_hess(p, obs, lam)
+        gmax = max(abs(x) for x in g)
+        if not math.isfinite(gmax):
+            return p, False
+        if gmax < 1e-10:
+            return p, True
+        L = _float_nll(p, obs, lam)
         try:
-            delta = solve_linear(h, [-v for v in g])
-            if not all(math.isfinite(v) for v in delta):
-                raise SingularMatrix("non-finite step")
+            delta = _float_gauss(h, [-x for x in g])
         except SingularMatrix:
-            h2 = [row[:] for row in h]
-            jit = 1e-11 * max(1.0, max(abs(h[i][i]) for i in range(d)))
-            for i in range(d):
-                h2[i][i] += jit
-            delta = solve_linear(h2, [-v for v in g])
-        gd = sum(g[i] * delta[i] for i in range(d))
-        L = neg_log_posterior(p, obs, lam)
+            return p, False
+        if not all(math.isfinite(x) for x in delta):
+            return p, False
         step = 1.0
         moved = False
-        for _ls in range(70):
+        for _ls in range(60):
             pn = [p[i] + step * delta[i] for i in range(d)]
-            if all(math.isfinite(v) for v in pn):
-                ln = neg_log_posterior(pn, obs, lam)
-                scale = max(1.0, abs(L))
-                if math.isfinite(ln) and ln <= L + 1e-4 * step * gd + 1e-24 * scale:
+            if all(math.isfinite(x) for x in pn):
+                Ln = _float_nll(pn, obs, lam)
+                if math.isfinite(Ln) and Ln < L:
                     p = pn
-                    last_move = step * max(abs(delta[i]) for i in range(d))
                     moved = True
                     break
             step *= 0.5
         if not moved:
-            # conservative gradient-ish safeguard
-            for i in range(d):
-                p[i] -= 1e-4 * g[i] / max(1.0, abs(h[i][i]))
-            last_move = 1e-4
-        if last_move < 1e-14:
+            return p, False
+    return p, True
+
+
+def _decimal_gradient_norm(obs, lam, p):
+    """High-precision residual gradient at a candidate point (no matrix solve).
+
+    Cheap relative to a full Decimal fit, this is the correctness gate that
+    decides whether the float64 solution is accurate enough.
+    """
+    _high_precision()
+    wmax = max(w for _, _, _, w in obs)
+    scale = _to_decimal(wmax)
+    lam_s = _to_decimal(lam) / scale
+    sobs = [(li, ri, _D(int(y)), _to_decimal(w) / scale) for li, ri, y, w in obs]
+    pd = [_to_decimal(x) for x in p]
+    g, _ = _grad_hess(pd, sobs, lam_s)
+    return float(max(abs(x) for x in g))
+
+
+def _fit_map_decimal(obs, lam, d):
+    """MAP estimate via backtracking Newton in high-precision Decimal.
+
+    The observation weights and the prior are divided by the largest weight so
+    the working problem stays well conditioned; the optimum is invariant under
+    that common scaling.  The Hessian is positive definite (lambda > 0), so
+    Newton with monotone backtracking converges to the unique optimum even for
+    one-sided 1e20 cells, without any float64 curvature underflow.
+    """
+    _high_precision()
+    wmax = max(w for _, _, _, w in obs)
+    lam_d = _to_decimal(lam)
+    scale = _to_decimal(wmax)
+    lam_s = lam_d / scale
+    sobs = [(li, ri, _D(int(y)), _to_decimal(w) / scale) for li, ri, y, w in obs]
+    p = [_D0] * d
+    for _ in range(200):
+        g, h = _grad_hess(p, sobs, lam_s)
+        if max(abs(x) for x in g) < _TOL:
             break
-    # final Newton polish (quadratic convergence near the optimum)
-    for _ in range(6):
-        g, h = grad_hessian(p, obs, lam)
+        L = _neg_log_posterior(p, sobs, lam_s)
+        ref = max(h[i][i] for i in range(d))
         try:
-            delta = solve_linear(h, [-v for v in g])
+            delta = _cholesky_solve(h, [-x for x in g])
         except SingularMatrix:
+            delta = _cholesky_solve(h, [-x for x in g], guard=ref * _TOL)
+        step = _D1
+        moved = False
+        for _ls in range(80):
+            pn = [p[i] + step * delta[i] for i in range(d)]
+            Ln = _neg_log_posterior(pn, sobs, lam_s)
+            if Ln.is_finite() and Ln < L:
+                p = pn
+                moved = True
+                break
+            step /= _D2
+        if not moved:
             break
-        if not all(math.isfinite(v) for v in delta):
-            break
-        move = max(abs(v) for v in delta)
-        for i in range(d):
-            p[i] += delta[i]
-        if move < 1e-15:
-            break
-    return p
+    return [float(x) for x in p]
 
 
-def hessian_at(p, obs, lam, d):
-    _, h = grad_hessian(p, obs, lam)
-    return h
+# A float64 solution whose Decimal residual gradient stays below this relative
+# bound is accurate to far better than the required 1e-9; otherwise refine.
+_FLOAT_GRAD_GATE = 1e-8
+
+
+def fit_map(obs, lam, d):
+    """Hybrid MAP: float64 fast path, Decimal refinement when saturated.
+
+    Well-conditioned data (the common case, including 32-model/200k-game
+    workloads) solves in a few float64 Newton iterations whose latency depends
+    only on the number of aggregated cells, not the raw game count.  When the
+    data is so one-sided that the Bernoulli curvature underflows in float64
+    (huge weight ratios), the residual-gradient gate routes the problem to the
+    exact high-precision path instead of returning a biased theta/std.
+    """
+    if not obs:
+        return [0.0] * d
+    p, reliable = _fit_map_float(obs, lam, d)
+    if reliable:
+        try:
+            if _decimal_gradient_norm(obs, lam, p) <= _FLOAT_GRAD_GATE:
+                return p
+        except Exception:
+            pass
+    return _fit_map_decimal(obs, lam, d)
+
+
+def posterior_covariance(obs, lam, p):
+    """Inverse negative-log-posterior Hessian at the MAP point (Decimal -> float).
+
+    Built at the original (un-normalized) weight scale so the covariance has the
+    correct physical units.
+    """
+    d = len(p)
+    if not obs:
+        h0 = float(lam)
+        return [[(1.0 / h0 if i == j else 0.0) for j in range(d)] for i in range(d)]
+    _high_precision()
+    lam_d = _to_decimal(lam)
+    dobs = [(li, ri, _D(int(y)), _to_decimal(w)) for li, ri, y, w in obs]
+    pd = [_to_decimal(x) for x in p]
+    _, h = _grad_hess(pd, dobs, lam_d)
+    inv = _invert_matrix(h)
+    return [[float(x) for x in row] for row in inv]
+
+
+def sigmoid(x):
+    if x >= 0.0:
+        if x > 37.0:
+            return 1.0
+        return 1.0 / (1.0 + math.exp(-x))
+    if x < -37.0:
+        return math.exp(x)
+    e = math.exp(x)
+    return e / (1.0 + e)
 
 
 # --------------------------------------------------------------------------- #
@@ -284,31 +528,60 @@ def normalize_name(v):
     return s if s else None
 
 
+def _positive_finite(v, what):
+    """Validate a weight multiplier: must be a strictly positive finite number."""
+    try:
+        x = as_float(v)
+    except (ValueError, TypeError):
+        raise ApiError(400, "invalid_weight", f"{what} must be a number, got {v!r}")
+    if not math.isfinite(x) or x <= 0.0:
+        raise ApiError(400, "invalid_weight", f"{what} must be a positive finite number")
+    return x
+
+
+def _nonneg_finite(v, what):
+    """Validate a win count / repeat multiplier: non-negative and finite.
+
+    A zero count is legal (that side simply won zero games and contributes no
+    cell); negatives, infinities and NaN are rejected.
+    """
+    try:
+        x = as_float(v)
+    except (ValueError, TypeError):
+        raise ApiError(400, "invalid_count", f"{what} must be a number, got {v!r}")
+    if not math.isfinite(x) or x < 0.0:
+        raise ApiError(400, "invalid_count", f"{what} must be a non-negative finite number")
+    return x
+
+
 def resolve_side_winner(winner, lname, rname):
-    """Return y=1 if left won, y=0 if right won; raise ApiError otherwise."""
+    """Return y=1 if left won, y=0 if right won; raise ApiError otherwise.
+
+    Used for bulk import entries.  Model names are matched exactly; seat
+    keywords (left/right/home/away/...) are accepted case-insensitively.
+    """
     if winner is None:
         raise ApiError(400, "invalid_match", "missing winner/outcome")
     if isinstance(winner, dict):
         winner = pick_key(winner, ("label", "model", "name", "id", "side", "winner"), None)
     if isinstance(winner, bool):
         return 1 if winner else 0
-    if isinstance(winner, (int, float)):
+    if isinstance(winner, (int, float)) and not isinstance(winner, bool):
         if int(winner) == 0:
             return 1  # index 0 of [left, right]
         if int(winner) == 1:
             return 0
         raise ApiError(400, "invalid_winner", f"bad winner index: {winner}")
     w = str(winner).strip()
+    if w == lname:
+        return 1
+    if w == rname:
+        return 0
     wl = w.lower()
-    if w in (lname,) or wl == str(lname).lower():
+    if wl in ("left", "l", "home", "leftside", "left_side", "0", "red", "zuo", "左", "左方", "左侧", "左席"):
         return 1
-    if w in (rname,) or wl == str(rname).lower():
+    if wl in ("right", "r", "away", "rightside", "right_side", "1", "blue", "you", "右", "右方", "右侧", "右席"):
         return 0
-    if wl in ("left", "l", "home", "leftside", "left_side", "0", "a", "red", "zuo", "左", "左方", "左侧", "左席"):
-        return 1
-    if wl in ("right", "r", "away", "rightside", "right_side", "1", "b", "blue", "you", "右", "右方", "右侧", "右席"):
-        return 0
-    # anonymized labels A/B are resolved by the ticket layer, not here
     raise ApiError(400, "invalid_winner", f"cannot resolve winner {winner!r}")
 
 
@@ -336,65 +609,51 @@ def extract_pair_names(e):
                 a, b = normalize_name(a), normalize_name(b)
                 if a and b:
                     return a, b
-        if len(s) == 2 and re.fullmatch(r"[A-Za-z0-9_]", s):
-            pass
     raise ApiError(400, "invalid_match", "entry needs left/right model names")
 
 
 def parse_match_entry(e):
-    """Parse one match entry into (lname, rname, y, weight).
+    """Parse one match entry into (lname, rname, y, weight) or a __multi__ list.
 
-    Aggregated win counts (e.g. left_wins=4) become weighted Bernoulli cells;
-    repeated single results (winner + count) likewise.
+    Aggregated win counts become weighted Bernoulli cells.  Every resulting
+    weight is validated as a positive finite number *before* any state change,
+    so malformed payloads are rejected atomically (400, original state kept).
     """
     if isinstance(e, (list, tuple)):
         if len(e) == 2:
             l, r = normalize_name(e[0]), normalize_name(e[1])
+            if not l or not r:
+                raise ApiError(400, "invalid_match", "entry needs two model names")
             return l, r, 1, 1.0
         l, r = normalize_name(e[0]), normalize_name(e[1])
+        if not l or not r:
+            raise ApiError(400, "invalid_match", "entry needs two model names")
         third = e[2]
         if isinstance(third, bool):
             y = 1 if third else 0
-            w = as_float(e[3]) if len(e) > 3 else 1.0
-            return l, r, y, max(w, 0.0)
-        if isinstance(third, (int, float)):
-            # Prose shorthand [left, right, left-win-count/weight] -> left wins.
-            w = float(third)
+            w = _positive_finite(e[3], "weight") if len(e) > 3 else 1.0
+            return l, r, y, w
+        if isinstance(third, (int, float)) and not isinstance(third, bool):
+            w = _positive_finite(third, "weight/count")
             y = 1
             if len(e) > 3 and e[3] is not None:
                 y = resolve_side_winner(e[3], l, r)
-            return l, r, y, max(w, 0.0)
+            return l, r, y, w
         y = resolve_side_winner(third, l, r)
-        w = as_float(e[3]) if len(e) > 3 else 1.0
-        return l, r, y, max(w, 0.0)
+        w = _positive_finite(e[3], "weight") if len(e) > 3 else 1.0
+        return l, r, y, w
     if not isinstance(e, dict):
         raise ApiError(400, "invalid_match", f"bad entry: {e!r}")
     lname, rname = extract_pair_names(e)
-    wv = pick_key(e, WEIGHT_KEYS, 1.0)
-    try:
-        w = as_float(wv)
-    except (ValueError, TypeError):
-        raise ApiError(400, "invalid_weight", f"bad weight {wv!r}")
-    if not math.isfinite(w) or w <= 0.0:
-        raise ApiError(400, "invalid_weight", "weight must be a positive finite number")
+    w = _positive_finite(pick_key(e, WEIGHT_KEYS, 1.0), "weight")
     lw = pick_key(e, LW_KEYS, None)
     rw = pick_key(e, RW_KEYS, None)
     cnt = pick_key(e, COUNT_KEYS, 1)
-    try:
-        mult = as_float(cnt)
-    except (ValueError, TypeError):
-        raise ApiError(400, "invalid_count", f"bad count {cnt!r}")
-    if not math.isfinite(mult) or mult < 0.0:
-        raise ApiError(400, "invalid_count", "count must be non-negative finite")
+    mult = _nonneg_finite(cnt, "count")
     out = []
     if lw is not None or rw is not None:
-        try:
-            lwn = as_float(lw) if lw is not None else 0.0
-            rwn = as_float(rw) if rw is not None else 0.0
-        except (ValueError, TypeError):
-            raise ApiError(400, "invalid_win_count", "win counts must be numbers")
-        if lwn < 0 or rwn < 0 or not (math.isfinite(lwn) and math.isfinite(rwn)):
-            raise ApiError(400, "invalid_win_count", "win counts must be non-negative finite")
+        lwn = _nonneg_finite(lw, "left_wins") if lw is not None else 0.0
+        rwn = _nonneg_finite(rw, "right_wins") if rw is not None else 0.0
         if lwn > 0:
             out.append((lname, rname, 1, w * lwn))
         if rwn > 0:
@@ -404,11 +663,15 @@ def parse_match_entry(e):
     else:
         winner = pick_key(e, WINNER_KEYS, None)
         if winner is None:
-            # default: an entry with no outcome is a left-win unit? No -- reject.
             raise ApiError(400, "invalid_match", "entry needs winner/outcome or win counts")
         y = resolve_side_winner(winner, lname, rname)
         if mult > 0:
             out.append((lname, rname, y, w * mult))
+    if not out:
+        raise ApiError(400, "invalid_match", "entry contributes zero games")
+    for _, _, _, cw in out:
+        if not math.isfinite(cw) or cw <= 0.0:
+            raise ApiError(400, "invalid_weight", "computed match weight must be positive finite")
     return out[0] if len(out) == 1 else ("__multi__", out)
 
 
@@ -467,8 +730,8 @@ class Store:
             self.models = OrderedDict()   # name -> mid
             self.lam = DEFAULT_LAMBDA
             self.rounds = OrderedDict()    # rid(str) -> {"cells": {key: W}}
-            self.global_cells = {}        # key -> W (incremental, rebuilt on withdrawal)
-            self.tickets = OrderedDict()  # tid -> ticket dict
+            self.global_cells = {}         # key -> W (rebuilt on withdrawal)
+            self.tickets = OrderedDict()   # tid -> ticket dict
             self.ticket_seq = 0
             self.game_units = 0.0
             gc.collect()
@@ -506,41 +769,72 @@ class Store:
             if not _locked:
                 self.lock.release()
 
-    def mid(self, name):
-        if name not in self.models:
-            self.models[name] = len(self.models)
-        return self.models[name]
+    def require_mid(self, name):
+        """Look up a registered model id; never auto-creates. 400 if unknown."""
+        mid = self.models.get(name)
+        if mid is None:
+            raise ApiError(400, "model_not_registered",
+                           f"model {name!r} is not registered; register it before use")
+        return mid
+
+    def is_registered(self, name):
+        return name in self.models
 
     # -- rounds / import ----------------------------------------------------- #
+    def _add_weight(self, target, k, w):
+        """Accumulate weight w into cell k with overflow/NaN protection.
+
+        A non-finite result means the field weight overflowed the state; reject
+        the whole request (400) before any corrupted value is committed.
+        """
+        nv = target.get(k, 0.0) + w
+        if not math.isfinite(nv):
+            raise ApiError(400, "weight_overflow",
+                           "accumulated field weight overflows finite range; state unchanged")
+        target[k] = nv
+        return nv
+
     def _apply_entry_list(self, rid, parsed_list):
-        """parsed_list: list of parse_match_entry results (each a tuple or
-        ('__multi__', list)). Builds pending cells, validates names, commits."""
-        rc = self.rounds.get(rid)
-        if rc is None:
-            rc = {"cells": {}}
-            self.rounds[rid] = rc
-        pending = {}
-        units = 0.0
-        auto = []
         expanded = []
         for parsed in parsed_list:
             if isinstance(parsed, tuple) and len(parsed) == 2 and parsed[0] == "__multi__":
                 expanded.extend(parsed[1])
             else:
                 expanded.append(parsed)
+        # Resolve and validate every model id against the registry and stage
+        # all cells BEFORE creating or mutating the round, so an unknown model
+        # or bad weight rejects atomically and leaves no empty round behind.
+        resolved = []
         for lname, rname, y, w in expanded:
-            li = self.mid(lname)
-            ri = self.mid(rname)
-            if lname not in auto and lname not in getattr(self, "_known_before", set()):
-                pass
+            li = self.require_mid(lname)
+            ri = self.require_mid(rname)
+            if not math.isfinite(w) or w <= 0.0:
+                raise ApiError(400, "invalid_weight", "match weight must be positive finite")
+            resolved.append((li, ri, y, w))
+        pending = {}
+        units = 0.0
+        for li, ri, y, w in resolved:
             k = cell_key(li, ri, y)
-            pending[k] = pending.get(k, 0.0) + w
+            nv = pending.get(k, 0.0) + w
+            if not math.isfinite(nv):
+                raise ApiError(400, "weight_overflow",
+                               "accumulated field weight overflows finite range; state unchanged")
+            pending[k] = nv
             units += w
-        # commit
+        if not math.isfinite(units):
+            raise ApiError(400, "weight_overflow", "total game units overflow finite range")
+        # fully validated -> create the round (if new) and commit the cells
+        rc = self.rounds.get(rid)
+        if rc is None:
+            rc = {"cells": {}}
+            self.rounds[rid] = rc
         for k, w in pending.items():
-            rc["cells"][k] = rc["cells"].get(k, 0.0) + w
-            self.global_cells[k] = self.global_cells.get(k, 0.0) + w
+            self._add_weight(rc["cells"], k, w)
+            self._add_weight(self.global_cells, k, w)
         self.game_units += units
+        if not math.isfinite(self.game_units):
+            # cannot happen given the guards, but keep the invariant explicit
+            raise ApiError(400, "weight_overflow", "total game units overflow finite range")
         return len(expanded), units, len(pending)
 
     def import_round(self, rid_raw, entries):
@@ -560,7 +854,12 @@ class Store:
             }
 
     def import_many(self, batches):
-        """Atomic multi-round import: validate/parse all, then commit."""
+        """Atomic multi-round import: validate/parse all, then commit.
+
+        Every batch is fully validated (names registered, weights positive
+        finite, no overflow) before a single cell is mutated, so any rejection
+        leaves the original state byte-for-byte intact.
+        """
         with self.lock:
             plan = []
             for b in batches:
@@ -571,14 +870,54 @@ class Store:
                 if not rid:
                     raise ApiError(400, "round_required", "each batch needs a round id")
                 ents = pick_key(b, ENTRIES_KEYS, None)
-                if not isinstance(ents, list):
+                if not isinstance(ents, list) or not ents:
                     raise ApiError(400, "empty_import", f"round {rid} needs a matches list")
                 plan.append((rid, [parse_match_entry(e) for e in ents]))
-            results = []
+            # Stage every batch into per-round pending cells first; this is where
+            # all validation and overflow checks run, before any commit.
+            staged = []
             for rid, parsed in plan:
-                count, units, cells = self._apply_entry_list(rid, parsed)
-                results.append({"round": rid, "imported": count, "game_units": units, "cells": cells})
-            return {"ok": True, "rounds": results, "models": list(self.models.keys()), "lambda": self.lam}
+                expanded = []
+                for parsed_entry in parsed:
+                    if (isinstance(parsed_entry, tuple) and len(parsed_entry) == 2
+                            and parsed_entry[0] == "__multi__"):
+                        expanded.extend(parsed_entry[1])
+                    else:
+                        expanded.append(parsed_entry)
+                pending = {}
+                units = 0.0
+                for lname, rname, y, w in expanded:
+                    li = self.require_mid(lname)
+                    ri = self.require_mid(rname)
+                    if not math.isfinite(w) or w <= 0.0:
+                        raise ApiError(400, "invalid_weight",
+                                       "match weight must be positive finite")
+                    k = cell_key(li, ri, y)
+                    nv = pending.get(k, 0.0) + w
+                    if not math.isfinite(nv):
+                        raise ApiError(400, "weight_overflow",
+                                       "accumulated field weight overflows finite range; state unchanged")
+                    pending[k] = nv
+                    units += w
+                if not math.isfinite(units):
+                    raise ApiError(400, "weight_overflow",
+                                   "total game units overflow finite range; state unchanged")
+                staged.append((rid, pending, units, len(expanded)))
+            # all batches validated -> commit
+            results = []
+            for rid, pending, units, count in staged:
+                rc = self.rounds.get(rid)
+                if rc is None:
+                    rc = {"cells": {}}
+                    self.rounds[rid] = rc
+                for k, w in pending.items():
+                    self._add_weight(rc["cells"], k, w)
+                    self._add_weight(self.global_cells, k, w)
+                self.game_units += units
+                results.append({"round": rid, "imported": count,
+                                "game_units": units, "cells": len(pending)})
+            return {"ok": True, "rounds": results,
+                    "models": list(self.models.keys()), "lambda": self.lam}
 
     def withdraw_round(self, rid_raw):
         rid = str(rid_raw)
@@ -588,9 +927,8 @@ class Store:
             rd = self.rounds.pop(rid)
             removed_cells = len(rd["cells"])
             removed_units = sum(rd["cells"].values())
-            # Rebuild global aggregates from remaining rounds. This is the
-            # zero-drift guarantee: huge weights absorbed by float addition
-            # cannot be subtracted away; recomputation restores exact state.
+            # Zero-drift guarantee: rebuild aggregates from the remaining rounds
+            # rather than subtracting, so float absorption can never leave drift.
             g = {}
             for rdata in self.rounds.values():
                 for k, w in rdata["cells"].items():
@@ -601,30 +939,28 @@ class Store:
                     "removed_game_units": removed_units, "remaining_rounds": len(self.rounds)}
 
     # -- estimation ---------------------------------------------------------- #
+    def _observations(self):
+        obs = []
+        for k, w in self.global_cells.items():
+            li, ri, y = decode_key(k)
+            obs.append((li, ri, y, w))
+        return obs
+
     def estimate(self):
         with self.lock:
             names = list(self.models.keys())
             n = len(names)
             d = n + 1
             lam = self.lam
-            obs = []
-            for k, w in self.global_cells.items():
-                li, ri, y = decode_key(k)
-                obs.append((li, ri, y, w))
-            p = fit_map(obs, lam, d) if n > 0 else [0.0] * d
-            gamma = p[n] if n > 0 else 0.0
-            h = hessian_at(p, obs, lam, d) if n > 0 else [[lam if i == j else 0.0 for j in range(d)] for i in range(d)]
-            try:
-                cov = invert_matrix(h)
-                cov_ok = True
-            except SingularMatrix:
-                h2 = [row[:] for row in h]
-                jit = 1e-10 * max(1.0, max(abs(h[i][i]) for i in range(d)))
-                for i in range(d):
-                    h2[i][i] += jit
-                cov = invert_matrix(h2)
-                cov_ok = False
+            obs = self._observations()
+            if n > 0:
+                p = fit_map(obs, lam, d)
+                cov = posterior_covariance(obs, lam, p)
+            else:
+                p = [0.0] * d
+                cov = [[(1.0 / lam if i == j else 0.0) for j in range(d)] for i in range(d)]
             theta = p[:n]
+            gamma = p[n] if n > 0 else 0.0
             win = {nm: {} for nm in names}
             for i in range(n):
                 for j in range(n):
@@ -636,7 +972,7 @@ class Store:
                     if u > v:
                         u, v = v, u
                     iu, iv = self.models[u], self.models[v]
-                    pr = sigmoid(theta[iu] - theta[iv])  # gamma=0 debiased
+                    pr = sigmoid(theta[iu] - theta[iv])   # gamma=0 debiased
                     var = cov[iu][iu] + cov[iv][iv] - 2.0 * cov[iu][iv]
                     std = math.sqrt(max(var, 0.0))
                     pairs.append({
@@ -666,6 +1002,23 @@ class Store:
                 for j in range(n):
                     flat_win[f"{names[i]}_vs_{names[j]}"] = win[names[i]][names[j]]
                     flat_win[f"{names[i]}-{names[j]}"] = win[names[i]][names[j]]
+            # Hessian for the response is reconstructed in float64 from the
+            # Decimal covariance path inputs (kept for field compatibility).
+            h_float = [[0.0] * d for _ in range(d)]
+            for k in range(d):
+                h_float[k][k] = lam
+            for li, ri, y, w in obs:
+                eta = theta[li] - theta[ri] + gamma
+                q = w * sigmoid(eta) * (1.0 - sigmoid(eta))
+                h_float[li][li] += q
+                h_float[ri][ri] += q
+                h_float[d - 1][d - 1] += q
+                h_float[li][ri] -= q
+                h_float[ri][li] -= q
+                h_float[li][d - 1] += q
+                h_float[d - 1][li] += q
+                h_float[ri][d - 1] -= q
+                h_float[d - 1][ri] -= q
             return {
                 "ok": True,
                 "lambda": lam,
@@ -681,10 +1034,11 @@ class Store:
                 "bias": gamma,
                 "gamma_hat": gamma,
                 "map": {"theta": dict(zip(names, theta)), "gamma": gamma},
-                "hessian": h,
+                "hessian": h_float,
                 "covariance": cov,
-                "covariance_ok": cov_ok,
-                "marginal_std": {nm: math.sqrt(max(cov[self.models[nm]][self.models[nm]], 0.0)) for nm in names},
+                "covariance_ok": True,
+                "marginal_std": {nm: math.sqrt(max(cov[self.models[nm]][self.models[nm]], 0.0))
+                                 for nm in names},
                 "pairs": pairs,
                 "ranked_pairs": [q["pair"] for q in pairs],
                 "win_rates": win,
@@ -702,28 +1056,33 @@ class Store:
             }
 
     # -- blind tickets ------------------------------------------------------- #
+    def _resolve_forced_pair(self, forced):
+        if isinstance(forced, str):
+            parts = re.split(r"[,|\s]+", forced.strip())
+            forced = [p for p in parts if p]
+        if isinstance(forced, dict):
+            forced = [pick_key(forced, LEFT_KEYS, None), pick_key(forced, RIGHT_KEYS, None)]
+        if not isinstance(forced, (list, tuple)) or len(forced) < 2:
+            raise ApiError(400, "bad_pair", "pair must be [left, right] or 'a,c'")
+        u, v = normalize_name(forced[0]), normalize_name(forced[1])
+        if not u or not v or u == v:
+            raise ApiError(400, "bad_pair", "pair must contain two distinct model names")
+        # both names must already be registered: no implicit creation
+        self.require_mid(u)
+        self.require_mid(v)
+        return u, v
+
     def choose_pair(self, forced=None):
         est = self.estimate()
         if est["model_count"] < 2:
             raise ApiError(409, "not_enough_models", "at least two registered models are required")
         if forced:
-            if isinstance(forced, str):
-                parts = re.split(r"[,|\s]+", forced.strip())
-                forced = [p for p in parts if p]
-            if isinstance(forced, dict):
-                forced = [pick_key(forced, LEFT_KEYS, None), pick_key(forced, RIGHT_KEYS, None)]
-            if not isinstance(forced, (list, tuple)) or len(forced) < 2:
-                raise ApiError(400, "bad_pair", "pair must be [left, right] or 'a,c'")
-            u, v = normalize_name(forced[0]), normalize_name(forced[1])
-            if not u or not v or u == v:
-                raise ApiError(400, "bad_pair", "pair must contain two distinct model names")
-            with self.lock:
-                self.mid(u)
-                self.mid(v)
+            u, v = self._resolve_forced_pair(forced)
+            target = sorted([u, v])
             for q in est["pairs"]:
-                if q["pair"] == sorted([u, v]):
+                if q["pair"] == target:
                     return q, est
-            raise ApiError(400, "pair_not_found", f"pair {[u, v]} unavailable")
+            raise ApiError(400, "pair_not_found", f"pair {target} unavailable")
         return est["pairs"][0], est
 
     def dispatch(self, seed=None, forced_pair=None):
@@ -797,29 +1156,46 @@ class Store:
             return out
 
     def _resolve_winner(self, ticket, winner):
+        """Strict blind reveal resolution.
+
+        Accepts only:
+          * the uppercase anonymized seat labels "A"/"B" of THIS ticket,
+          * a seat keyword resolving to this ticket's left/right occupant, or
+          * the exact name of one of the two models on THIS ticket.
+        A model not on the ticket, or an unrecognized label, is rejected (400);
+        labels/names can never be credited to the opposing model.
+        Returns (winner_label, winner_model, y) with y=1 left-seat win.
+        """
         if isinstance(winner, dict):
             winner = pick_key(winner, ("label", "model", "name", "id", "side", "winner"), None)
+        if isinstance(winner, bool):
+            winner = "A" if winner else "B"
         if winner is None:
             raise ApiError(400, "invalid_winner", "winner is required")
         w = str(winner).strip()
-        wl = w.lower()
         lm, rm = ticket["left_model"], ticket["right_model"]
         ll, rl = ticket["left_label"], ticket["right_label"]
-        # anon labels first (case-insensitive)
-        if w == ll or wl == ll.lower():
-            return ll, lm, 1
-        if w == rl or wl == rl.lower():
-            return rl, rm, 0
+        # 1) anonymized labels: uppercase A/B only, and must match this ticket
+        if w in ("A", "B"):
+            if w == ll:
+                return ll, lm, 1
+            if w == rl:
+                return rl, rm, 0
+            raise ApiError(400, "invalid_winner",
+                           f"label {w!r} is not a label on ticket {ticket['ticket_id']}")
+        # 2) explicit seat keywords (left/right/...)
+        wl = w.lower()
         if wl in ("left", "l", "home", "0", "red", "zuo", "左", "左方", "左侧", "左席"):
             return ll, lm, 1
         if wl in ("right", "r", "away", "1", "blue", "you", "右", "右方", "右侧", "右席"):
             return rl, rm, 0
-        if w == lm or wl == lm.lower():
+        # 3) exact model name, and only if the model is on THIS ticket
+        if w == lm:
             return ll, lm, 1
-        if w == rm or wl == rm.lower():
+        if w == rm:
             return rl, rm, 0
         raise ApiError(400, "invalid_winner",
-                       f"winner {winner!r} is not one of {[ll, rl, lm, rm, 'left', 'right']}")
+                       f"winner {winner!r} is not label A/B, a seat, or a model on this ticket")
 
     def reveal(self, tid, winner, round_raw):
         if round_raw is None or str(round_raw).strip() == "":
@@ -833,19 +1209,18 @@ class Store:
             if ticket["status"] == "voided":
                 raise ApiError(409, "ticket_voided",
                                f"ticket {ticket['ticket_id']} was voided; state preserved")
+            # resolve BEFORE mutating anything -> invalid winner is a clean 400
             label, win_model, y = self._resolve_winner(ticket, winner)
             lname, rname = ticket["left_model"], ticket["right_model"]
-            if y == 0:
-                # winner is the right-seat model: record oriented seats as stored
-                pass
-            li, ri = self.mid(lname), self.mid(rname)
+            li, ri = self.require_mid(lname), self.require_mid(rname)
             k = cell_key(li, ri, y)
             rc = self.rounds.get(rid)
             if rc is None:
                 rc = {"cells": {}}
                 self.rounds[rid] = rc
-            rc["cells"][k] = rc["cells"].get(k, 0.0) + 1.0   # blind reveal w=1
-            self.global_cells[k] = self.global_cells.get(k, 0.0) + 1.0
+            # blind reveal always carries unit weight; guard the accumulation
+            self._add_weight(rc["cells"], k, 1.0)
+            self._add_weight(self.global_cells, k, 1.0)
             self.game_units += 1.0
             ticket["status"] = "revealed"
             ticket["reveal"] = {
@@ -910,7 +1285,6 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
-    # -- helpers ------------------------------------------------------------- #
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
@@ -958,7 +1332,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    # -- main dispatch ------------------------------------------------------- #
     def handle_one(self, method):
         try:
             parts = urlsplit(self.path)
@@ -969,7 +1342,8 @@ class Handler(BaseHTTPRequestHandler):
             if method in ("POST", "PUT", "PATCH"):
                 body = self.read_body()
             self.route(method, path, qget, body)
-        except ApiError as e:            self.send_json({"ok": False, "error": e.code, "message": e.message, **e.extra}, e.status)
+        except ApiError as e:
+            self.send_json({"ok": False, "error": e.code, "message": e.message, **e.extra}, e.status)
         except SingularMatrix as e:
             self.send_json({"ok": False, "error": "numerical_error", "message": str(e)}, 500)
         except Exception as e:  # never crash the server on a bad request
@@ -995,10 +1369,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self.options()
 
-    # -- routing ------------------------------------------------------------- #
     def route(self, method, path, qget, body):
         p = path.rstrip("/") or "/"
-        # common API-prefix conventions
         if p.startswith("/api/v1/"):
             p = "/api/" + p[len("/api/v1/"):]
         elif p.startswith("/v1/"):
@@ -1007,10 +1379,9 @@ class Handler(BaseHTTPRequestHandler):
         raw_body = body
 
         def round_from(*extra):
-            for src in (b,):
-                v = pick_key(src, ROUND_KEYS, None)
-                if v is not None:
-                    return str(v)
+            v = pick_key(b, ROUND_KEYS, None)
+            if v is not None:
+                return str(v)
             v = qget("round") or qget("round_id") or qget("round_no")
             if v:
                 return str(v)
@@ -1024,15 +1395,10 @@ class Handler(BaseHTTPRequestHandler):
 
         # health / index ---------------------------------------------------- #
         if p in ("/health", "/healthz", "/ping", "/api/health", "/_health"):
-            est = None
-            try:
-                est = STORE.estimate()
-            except Exception:
-                pass
             self.send_json({"ok": True, "status": "healthy", "service": "gsb-blind-api",
                             "time": time.time(), "models": len(STORE.models),
-                            "rounds": len(STORE.rounds), "tickets": len(STORE.tickets) and
-                            len([t for k, t in STORE.tickets.items() if k.startswith("T")]),
+                            "rounds": len(STORE.rounds),
+                            "tickets": len([t for k, t in STORE.tickets.items() if k.startswith("T")]),
                             "lambda": STORE.lam})
             return
         if p in ("/", "/index", "/api") and method == "GET":
@@ -1135,7 +1501,7 @@ class Handler(BaseHTTPRequestHandler):
         # withdraw ----------------------------------------------------------- #
         if p in ("/api/withdraw", "/withdraw", "/api/rounds/withdraw", "/api/round/withdraw"):
             if method in ("POST", "DELETE"):
-                rid = pick_key(b, ("round", "round_id", "round_no", "round_number", "id", "round"), None)
+                rid = pick_key(b, ("round", "round_id", "round_no", "round_number", "id"), None)
                 if rid is None:
                     rid = qget("round") or qget("round_id")
                 res = STORE.withdraw_round(rid)
@@ -1169,6 +1535,7 @@ class Handler(BaseHTTPRequestHandler):
                  "/api/assign", "/api/seat-assign"):
             seed = pick_key(b, ("seed",), None) if method in ("POST", "PUT") else qget("seed")
             pair = pick_key(b, ("pair", "models", "contestants"), None) if method in ("POST", "PUT") else qget("pair")
+            # pair names must be registered (choose_pair enforces it)
             q, _ = STORE.choose_pair(pair)
             u, v = q["pair"]
             si = seed_to_int(seed)
@@ -1186,8 +1553,8 @@ class Handler(BaseHTTPRequestHandler):
                  "/api/orders", "/orders", "/api/tickets", "/tickets", "/api/blind",
                  "/blind", "/api/blind/order", "/blind/order", "/api/blind/tickets"):
             if method == "GET":
-                self.send_json({"ok": True, "tickets": STORE.list_tickets(qget("status")),
-                                "count": len(STORE.list_tickets(qget("status")))})
+                tickets = STORE.list_tickets(qget("status"))
+                self.send_json({"ok": True, "tickets": tickets, "count": len(tickets)})
                 return
             if method in ("POST", "PUT"):
                 seed = pick_key(b, ("seed", "seed_value"), None)
@@ -1254,11 +1621,15 @@ class Handler(BaseHTTPRequestHandler):
                     nm = normalize_name(x)
                     if nm:
                         out.append(nm)
+                if not out:
+                    raise ApiError(400, "models_required", "model name list is empty")
                 return out
         v = pick_key(b, ("name", "model", "model_name", "id", "model_id"), None)
         if v is not None:
-            return [normalize_name(v)]
-        raise ApiError(400, "models_required", "provide {\"names\": [...]} or {\"name\": \"a\"}")
+            nm = normalize_name(v)
+            if nm:
+                return [nm]
+        raise ApiError(400, "models_required", 'provide {"names": [...]} or {"name": "a"}')
 
     def _lam_from_body(self, b):
         return pick_key(b, ("lambda", "lam", "precision", "prior_precision", "lambda_", "λ"), None)
@@ -1270,7 +1641,6 @@ class Handler(BaseHTTPRequestHandler):
                     for rid, rd in STORE.rounds.items()}
 
     def _handle_import_body(self, b, qget, round_from, raw=None):
-        # multi-round envelope
         batches = pick_key(b, BATCH_KEYS, None)
         if isinstance(batches, list) and batches and all(isinstance(x, dict) for x in batches):
             res = STORE.import_many(batches)
@@ -1286,7 +1656,6 @@ class Handler(BaseHTTPRequestHandler):
         if entries is None and isinstance(b, list):
             entries = b
         if entries is None:
-            # body itself may be a single match object
             if isinstance(b, dict) and (pick_key(b, LEFT_KEYS, None) or pick_key(b, PAIR_KEYS, None)):
                 entries = [b]
         if not isinstance(entries, list):
@@ -1320,10 +1689,9 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "ticket_required", "ticket id is required")
         if action in ("void", "cancel"):
             reason = pick_key(b, ("reason", "note", "message"), None) if isinstance(b, dict) else None
-            t = STORE.void_ticket(tid, reason)
+            t = STORE.void_ticket(tid)
             self.send_json({"ok": True, "action": "void", "ticket": t})
             return
-        # reveal / vote / submit
         winner = None
         round_raw = None
         if isinstance(b, dict):
